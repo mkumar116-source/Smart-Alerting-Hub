@@ -17,7 +17,9 @@
   main { padding: 24px; max-width: 1000px; margin: 0 auto; }
   table { width: 100%; border-collapse: collapse; background: var(--panel); border-radius: 6px; overflow: hidden; }
   th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); font-size: 14px; }
-  th { color: var(--muted); font-weight: 600; }
+  th { color: var(--muted); font-weight: 600; cursor: pointer; user-select: none; }
+  th[data-sort-dir="asc"]::after { content: " \25B2"; font-size: 10px; }
+  th[data-sort-dir="desc"]::after { content: " \25BC"; font-size: 10px; }
   .sev-info { color: var(--info); }
   .sev-warning { color: var(--warning); }
   .sev-critical { color: var(--critical); font-weight: 600; }
@@ -51,5 +53,34 @@
 <main>
 {% block content %}{% endblock %}
 </main>
+<script>
+// [SAH-3] Generic click-to-sort for every table's header row. Text sort, with a
+// numeric-aware comparison when every cell in that column parses as a number.
+document.querySelectorAll('table').forEach(function (table) {
+  var headerRow = table.querySelector('tr');
+  if (!headerRow) return;
+  var ths = headerRow.querySelectorAll('th');
+  ths.forEach(function (th, idx) {
+    th.addEventListener('click', function () {
+      var tbody = table.tBodies[0] || table;
+      var rows = Array.prototype.slice.call(tbody.querySelectorAll('tr'))
+        .filter(function (r) { return r !== headerRow; });
+      var dir = th.dataset.sortDir === 'asc' ? 'desc' : 'asc';
+      ths.forEach(function (t) { delete t.dataset.sortDir; });
+      th.dataset.sortDir = dir;
+      rows.sort(function (a, b) {
+        var av = (a.children[idx] ? a.children[idx].innerText : '').trim();
+        var bv = (b.children[idx] ? b.children[idx].innerText : '').trim();
+        var an = parseFloat(av), bn = parseFloat(bv);
+        var cmp = (av !== '' && bv !== '' && !isNaN(an) && !isNaN(bn))
+          ? an - bn
+          : av.localeCompare(bv);
+        return dir === 'asc' ? cmp : -cmp;
+      });
+      rows.forEach(function (r) { tbody.appendChild(r); });
+    });
+  });
+});
+</script>
 </body>
 </html>

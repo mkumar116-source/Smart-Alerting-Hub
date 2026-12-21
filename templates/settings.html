@@ -31,6 +31,15 @@
     Window: <input type="number" name="digest_window_seconds" value="{{ s.digest_window_seconds }}" min="1" style="width:80px;"> seconds
   </div>
 
+  <h2 style="margin-top: 28px;">Network (requires restart to take effect)</h2>
+
+  <label>Bind override (leave blank to auto-detect kumar-pc's LAN IP: currently <code>{{ detected_lan_ip }}</code>)</label>
+  <div class="row"><input type="text" name="bind_host" value="{{ s.bind_host }}" placeholder="auto" style="width:220px;"></div>
+  <p class="muted" style="max-width:480px;">The hub binds to 127.0.0.1 plus this address (not 0.0.0.0/all interfaces). Use this only if auto-detect picks the wrong network adapter.</p>
+
+  <label><input type="checkbox" name="tls_enabled" {% if s.tls_enabled %}checked{% endif %}> Serve HTTPS with a self-signed certificate instead of plain HTTP</label>
+  <p class="muted" style="max-width:480px;">A self-signed cert is generated into data/ the first time this is turned on. Browsers will warn until you trust it manually. Every tool currently sending alerts here uses http:// — update each one's hub URL to https:// before relying on this, or they'll start failing.</p>
+
   <p style="margin-top:20px;"><button type="submit">Save</button></p>
 </form>
 {% endblock %}

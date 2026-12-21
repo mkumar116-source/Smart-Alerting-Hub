@@ -21,6 +21,15 @@ DEFAULTS = {
     "digest_enabled": False,
     "digest_window_seconds": 20,       # batch non-critical alerts from one tool into
                                         # one Telegram message within this window
+    "bind_host": "",                   # [SAH-5] empty = auto-detect kumar-pc's LAN IP at
+                                        # startup and bind only to that + 127.0.0.1 (not
+                                        # 0.0.0.0/all interfaces). Set to override on a
+                                        # multi-NIC machine. Takes effect on next restart.
+    "tls_enabled": False,              # [SAH-6] serve HTTPS with a self-signed cert
+                                        # (generated into data/ on first use) instead of
+                                        # plain HTTP. Off by default so existing http://
+                                        # callers keep working until their URLs are updated.
+                                        # Takes effect on next restart.
 }
 
 

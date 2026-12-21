@@ -1,8 +1,12 @@
 """SAH — Smart Alerting Hub. Central alert receiver/router for Kumar's Flask tools."""
 import datetime
+import ipaddress
+import os
+import socket
+import threading
 
 from flask import Flask, request, jsonify, render_template, redirect, url_for, session
-from werkzeug.serving import WSGIRequestHandler
+from werkzeug.serving import WSGIRequestHandler, make_server
 
 import auth
 import db
@@ -33,6 +37,77 @@ class QuietRequestHandler(WSGIRequestHandler):
     """Drops the Flask/Python version details from the Server header."""
     server_version = "Werkzeug"
     sys_version = ""
+
+
+CERT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "cert.pem")
+KEY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "key.pem")
+
+
+def _get_lan_ip():
+    """[SAH-5] Best-effort detection of kumar-pc's LAN IP (not loopback), so the hub can
+    bind to that + 127.0.0.1 instead of 0.0.0.0 (all interfaces, incl. VPN/virtual adapters).
+    Falls back to 0.0.0.0 if detection fails, so a glitch here never makes the hub
+    unreachable outright."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))  # no packet actually sent; just picks the outbound interface
+            ip = s.getsockname()[0]
+        finally:
+            s.close()
+        if ip and not ip.startswith("127."):
+            return ip
+    except OSError:
+        pass
+    return "0.0.0.0"
+
+
+def _ensure_tls_cert(bind_host):
+    """[SAH-6] Generates a self-signed cert (once, persisted into data/) covering
+    localhost/127.0.0.1/bind_host, so HTTPS can be turned on without an external CA.
+    Browsers (and requests-based callers without verify=False) will need to trust it
+    manually the first time — expected for a LAN-only self-signed setup."""
+    if os.path.exists(CERT_PATH) and os.path.exists(KEY_PATH):
+        return (CERT_PATH, KEY_PATH)
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "smart-alerting-hub.local")])
+    san_list = [x509.DNSName("localhost")]
+    for ip_str in {"127.0.0.1", bind_host}:
+        try:
+            san_list.append(x509.IPAddress(ipaddress.ip_address(ip_str)))
+        except ValueError:
+            pass
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(datetime.datetime.utcnow())
+        .not_valid_after(datetime.datetime.utcnow() + datetime.timedelta(days=3650))
+        .add_extension(x509.SubjectAlternativeName(san_list), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    os.makedirs(os.path.dirname(CERT_PATH), exist_ok=True)
+    with open(CERT_PATH, "wb") as f:
+        f.write(cert.public_bytes(serialization.Encoding.PEM))
+    with open(KEY_PATH, "wb") as f:
+        f.write(key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption(),
+        ))
+    return (CERT_PATH, KEY_PATH)
+
+
+def _run_server(host, port, ssl_context=None):
+    httpd = make_server(host, port, app, request_handler=QuietRequestHandler, ssl_context=ssl_context)
+    httpd.serve_forever()
 
 
 def _client_ip():
@@ -287,6 +362,8 @@ def settings_page():
                 "escalation_window_minutes": int(request.form.get("escalation_window_minutes", 15)),
                 "digest_enabled": request.form.get("digest_enabled") == "on",
                 "digest_window_seconds": int(request.form.get("digest_window_seconds", 20)),
+                "bind_host": (request.form.get("bind_host") or "").strip(),
+                "tls_enabled": request.form.get("tls_enabled") == "on",
             }
             if new_values["telegram_min_severity"] not in db.VALID_SEVERITIES:
                 raise ValueError("invalid severity")
@@ -294,7 +371,10 @@ def settings_page():
         except (ValueError, TypeError) as e:
             error = f"Invalid value: {e}"
     s = settings_mod.get_settings()
-    return render_template("settings.html", s=s, severities=db.VALID_SEVERITIES, error=error)
+    return render_template(
+        "settings.html", s=s, severities=db.VALID_SEVERITIES, error=error,
+        detected_lan_ip=_get_lan_ip(),
+    )
 
 
 if __name__ == "__main__":
@@ -302,5 +382,22 @@ if __name__ == "__main__":
     telegram_bot.ensure_default_config()
     settings_mod.ensure_settings_defaults()
     digest.start_digest_thread()
+    telegram_bot.start_retry_thread()
     app.secret_key = auth.get_secret_key()
-    app.run(host="0.0.0.0", port=8512, debug=False, request_handler=QuietRequestHandler)
+
+    s = settings_mod.get_settings()
+    bind_host = s.get("bind_host") or _get_lan_ip()
+    ssl_ctx = None
+    if s.get("tls_enabled"):
+        ssl_ctx = _ensure_tls_cert(bind_host)
+        print(f"[app] TLS enabled — serving https:// on 127.0.0.1 and {bind_host}, port 8512")
+    else:
+        print(f"[app] serving http:// on 127.0.0.1 and {bind_host}, port 8512")
+
+    # [SAH-5] bind to loopback + the detected/overridden LAN IP only (not 0.0.0.0/all
+    # interfaces) unless detection failed, in which case bind_host is already "0.0.0.0".
+    hosts = ["127.0.0.1", bind_host] if bind_host != "0.0.0.0" else ["0.0.0.0"]
+    hosts = list(dict.fromkeys(hosts))  # de-dupe while keeping order, in case bind_host is 127.0.0.1
+    for h in hosts[1:]:
+        threading.Thread(target=_run_server, args=(h, 8512, ssl_ctx), daemon=True).start()
+    _run_server(hosts[0], 8512, ssl_ctx)
